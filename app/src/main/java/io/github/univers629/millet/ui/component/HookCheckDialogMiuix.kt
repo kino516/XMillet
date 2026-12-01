@@ -174,10 +174,8 @@ internal val HOOK_ID_TARGET_HINTS: Map<String, String> = mapOf(
     "S32_CLOUD_FROZEN_WL" to "ListAppsManager#dealCloudWhiteList",
     "S33_POLICY_ALLOW_FREEZE" to "PolicyMaker#isAllowFreeze",
     "S43_LIST_APPS_INIT" to "ListAppsManager#<init>",
-    "S44_SLEEP_MODE_WL" to "ListAppsManager#updateSleepMode",
-    "S45_WHITE_LIST_QUERY" to "ListAppsManager#isInWhiteList",
-    "S46_AUROGON_FILTER" to "AurogonFilterManager#filter",
-    "S47_POLICY_ALLOW_FG" to "PolicyMaker#isAllowFg",
+    "S44_WHITE_LIST_QUERY" to "ListAppsManager#isInWhiteList",
+    "S45_AUROGON_FILTER" to "AurogonFilterManager#filter",
     "S34" to "DeviceIdleController#isUpcomingAlarmClock",
     "S38_DOZE_BECOME_ACTIVE" to "DeviceIdleController#becomeActiveLocked",
     "S39_DOZE_STEP_IDLE" to "DeviceIdleController#stepIdleStateLocked",
@@ -235,11 +233,9 @@ fun generateHookDiagnostics(
                     "澎湃 OS3 的适配路径使用 KillProcessController 与 FrozenAppController 等新入口，不要求已移除的 com.miui.powerkeeper.millet 旧点位；" +
                         "具体宿主能力与注册结果仍以本机上报为准。"
                 VersionGate.RomTier.OS4 ->
-                    "澎湃 OS4 移除了 PowerKeeper 侧的 com.miui.powerkeeper.millet 整包（MilletPolicy/MilletHandler/FreezeBinder）" +
-                        "与 FrozenAppController/PowerCheckerController，冻结策略下沉到系统侧 Greeze 的 PolicyMaker 与 ListAppsManager：" +
-                        "白名单初始化→S43、云名单→S32、睡眠模式→S44、无限制/亮屏白名单查询→S45、冻结资格→S33、" +
-                        "底层豁免表→S46、前台服务豁免→S47。" +
-                        "因此电量侧 P2/P3/P5/P6/P10/P23 在本版本没有宿主属于正常现象，具体注册结果仍以本机上报为准。"
+                    "澎湃 OS4 移除了 PowerKeeper 侧的 com.miui.powerkeeper.millet 整包与 FrozenAppController/PowerCheckerController，" +
+                        "冻结策略收归系统侧 Greeze 的 PolicyMaker、ListAppsManager 与 AurogonFilterManager（S32/S33/S43–S45），" +
+                        "PowerKeeper 侧由 KillProcessController 与 ActiveStateController 承担；旧电量侧点位在本版本无宿主属正常现象，具体注册结果以本机上报为准。"
                 null ->
                     "未能读取 ro.mi.os.version.name 与 ro.miui.ui.version.name，无法判断宿主版本；下面的条目按运行时探测结果展示。"
             } + "版本属性不能证明官方冻结链路已注册或内核冻结已完成。",

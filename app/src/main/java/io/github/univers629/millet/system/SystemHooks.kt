@@ -85,8 +85,11 @@ object SystemHooks {
                 PrefGroup.DOZE_FLAGS -> BroadcastAndDozeHooks.onDozeConfigChanged()
 
                 PrefGroup.APP_SETS -> {
-                    // 名单变动先刷新快照，S45 才会立刻按新配置判定
-                    SystemState.refreshUserWhitePackageSnapshot()
+                    if (changedKey == PrefsKeys.WHITE_APP_SET || changedKey == "*") {
+                        // 白名单变更时同步刷新 S44 快照并对 ListAppsManager.USE_DATA_WHITE_LIST 做差分增删
+                        runCatching { SystemState.syncUserWhiteListToListAppsManager() }
+                            .onFailure { Logger.error("热同步 ListAppsManager 免冻白名单失败", it) }
+                    }
                     when (changedKey) {
                         PrefsKeys.MESSAGE_APP_SET,
                         PrefsKeys.FORCE_FREEZE_SET,
@@ -135,13 +138,10 @@ object SystemHooks {
         FreezeGateHooks.buildS31AurogonUpdateTargetListHook(classLoader),
         FreezeGateHooks.buildS32CloudFrozenWhiteListHook(),
         FreezeGateHooks.buildS33PolicyMakerAllowFreezeHook(),
-        // OS4：ListAppsManager 接替 MilletPolicy 的白名单职责（对应旧点位 P2 / P6 / P5+P10）
+        // OS3/OS4：ListAppsManager 免冻白名单同步与查询、AurogonFilterManager NO_RESTRICT 过滤收紧
         FreezeGateHooks.buildS43ListAppsManagerInitHook(),
-        FreezeGateHooks.buildS44SleepModeWhiteListHook(),
-        FreezeGateHooks.buildS45WhiteListQueryHook(),
-        // OS4：最底层豁免表与前台服务入口
-        FreezeGateHooks.buildS46AurogonFilterHook(),
-        FreezeGateHooks.buildS47PolicyMakerAllowFgHook(),
+        FreezeGateHooks.buildS44WhiteListQueryHook(),
+        FreezeGateHooks.buildS45AurogonFilterHook(),
         BroadcastAndDozeHooks.buildS9BroadcastSkipPolicyHook(),
         BroadcastAndDozeHooks.buildS10BroadcastQueueDeliverHook(),
         FreezeGateHooks.buildS24AllowBroadcastHook(),
@@ -198,15 +198,15 @@ object SystemHooks {
         if (PrefReader.systemPrefs.blockCloudFrozenWhitelist) {
             SystemState.syncCloudFrozenWhiteListToListAppsManager(block = true, classLoader = classLoader)
         }
-        // OS4：ListAppsManager 可能早于 Hook 完成构造，这里补一次用户白名单合并
-        SystemState.refreshUserWhitePackageSnapshot()
-        runCatching { SystemState.ensureUserWhiteInListAppsManager(loader = classLoader) }
-            .onSuccess { added ->
-                Logger.alwaysWarn(
-                    "OS4 ListAppsManager 白名单合并：added=$added, 用户名单=${SystemState.userWhitePackageCount()}"
-                )
+        // OS3/OS4：ListAppsManager 可能早于 Hook 完成构造，启动期补同步一次主用户免冻白名单
+        SystemState.refreshPrimaryUserWhitePackageSnapshot()
+        runCatching { SystemState.syncUserWhiteListToListAppsManager(loader = classLoader) }
+            .onSuccess { delta ->
+                if (delta != null && (delta.first > 0 || delta.second > 0)) {
+                    Logger.alwaysInfo("ListAppsManager 免冻白名单同步：+${delta.first}/-${delta.second}")
+                }
             }
-            .onFailure { Logger.error("OS4 ListAppsManager 白名单合并失败", it) }
+            .onFailure { Logger.error("ListAppsManager 免冻白名单同步失败", it) }
         if (SystemState.isGreezeReady) {
             SystemState.syncMessageAppsToAurogon()
             BroadcastAndDozeHooks.scheduleMessageDozeSync()

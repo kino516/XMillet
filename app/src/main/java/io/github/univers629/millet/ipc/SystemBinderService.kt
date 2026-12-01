@@ -315,15 +315,16 @@ class SystemBinderService : Binder() {
     /**
      * 启用并拉起「电量与性能（com.miui.powerkeeper）」。
      *
-     * 被去精简脚本 `pm disable` 掉的机器上，powerkeeper 进程根本不会创建，
-     * 电量侧的 Hook 自然无从注入，App 只能看到「尚未连接到系统服务」，
-     * 而提示里的「亮灭屏一次」永远不会生效。这里由 system_server 以自身身份
-     * 直接改写组件启用状态并拉起常驻服务（system uid 持有 powerkeeper 的
-     * BIND_SERVICE 签名权限），整条链路不需要 root，也不需要用户手动敲命令。
+     * 当宿主包被 `pm disable` 禁用时，进程不会创建，电量侧 Hook 无法注入。
+     * 此处由 `system_server` 以自身身份检查组件启用状态，必要时恢复为默认并拉起常驻服务。
      *
-     * @return 位掩码：1 = 本次改写了启用状态，2 = 已发起服务启动，4 = 调用返回时回调已连上。
+     * @return 位掩码（[MilletIpcContract.ENSURE_PK_BIT_ENABLED] /
+     *   [MilletIpcContract.ENSURE_PK_BIT_STARTED] / [MilletIpcContract.ENSURE_PK_BIT_CONNECTED]）。
      */
     private fun ensurePowerKeeperAlive(): Int {
+        if (clientCallbacks[MilletIpcContract.CLIENT_POWER_KEEPER]?.binder?.isBinderAlive == true) {
+            return MilletIpcContract.ENSURE_PK_BIT_CONNECTED
+        }
         val ctx = SystemState.systemContext ?: return 0
         val pkg = MilletIpcContract.PACKAGE_POWER_KEEPER
         var bits = 0
@@ -339,17 +340,17 @@ class SystemBinderService : Binder() {
                 runCatching {
                     pm.setApplicationEnabledSetting(pkg, PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, 0)
                 }.onSuccess {
-                    bits = bits or 1
+                    bits = bits or MilletIpcContract.ENSURE_PK_BIT_ENABLED
                     Logger.alwaysWarn("电量与性能处于禁用状态（state=$state），已由系统侧重新启用")
                 }.onFailure {
                     Logger.error("重新启用 $pkg 失败: ${it.message}", it)
                 }
             }
-            // startService 对已运行的常驻服务是幂等的，因此无论是否刚改写启用状态都补一次启动请求。
+            // startService 对已运行的常驻服务是幂等的，无论是否刚改写启用状态均补一次启动请求。
             runCatching {
                 ctx.startService(Intent().setClassName(pkg, MilletIpcContract.POWER_KEEPER_BACKGROUND_SERVICE))
             }.onSuccess {
-                bits = bits or 2
+                bits = bits or MilletIpcContract.ENSURE_PK_BIT_STARTED
                 Logger.alwaysWarn("已向 $pkg 发起 PowerKeeperBackgroundService 启动请求")
             }.onFailure {
                 Logger.error("拉起 $pkg 失败: ${it.message}", it)
@@ -358,7 +359,7 @@ class SystemBinderService : Binder() {
             Binder.restoreCallingIdentity(token)
         }
         if (clientCallbacks[MilletIpcContract.CLIENT_POWER_KEEPER]?.binder?.isBinderAlive == true) {
-            bits = bits or 4
+            bits = bits or MilletIpcContract.ENSURE_PK_BIT_CONNECTED
         }
         return bits
     }

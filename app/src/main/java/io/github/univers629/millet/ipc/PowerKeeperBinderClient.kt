@@ -463,10 +463,11 @@ object PowerKeeperBinderClient {
     /**
      * 请求 system_server 启用并拉起「电量与性能」（事务码 22）。
      *
-     * 对应「powerkeeper 被 pm disable 后电量侧永远连不上」的场景：App 侧没有
-     * 改写系统组件状态的权限，这件事只能由 system_server 做。
+     * App 侧无改写系统组件启用状态的权限，需由 system_server 以自身身份恢复并拉起服务。
      *
-     * @return 位掩码（1=已启用，2=已发起启动，4=已连上回调）；系统服务未连接时返回 null。
+     * @return 位掩码（[MilletIpcContract.ENSURE_PK_BIT_ENABLED] /
+     *   [MilletIpcContract.ENSURE_PK_BIT_STARTED] / [MilletIpcContract.ENSURE_PK_BIT_CONNECTED]）；
+     *   系统服务未连接时返回 null。
      */
     fun ensurePowerKeeperAlive(): Int? {
         val binder = remoteSystemBinder ?: return null
