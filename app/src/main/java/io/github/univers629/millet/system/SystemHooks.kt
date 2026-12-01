@@ -85,6 +85,8 @@ object SystemHooks {
                 PrefGroup.DOZE_FLAGS -> BroadcastAndDozeHooks.onDozeConfigChanged()
 
                 PrefGroup.APP_SETS -> {
+                    // 名单变动先刷新快照，S45 才会立刻按新配置判定
+                    SystemState.refreshUserWhitePackageSnapshot()
                     when (changedKey) {
                         PrefsKeys.MESSAGE_APP_SET,
                         PrefsKeys.FORCE_FREEZE_SET,
@@ -133,6 +135,13 @@ object SystemHooks {
         FreezeGateHooks.buildS31AurogonUpdateTargetListHook(classLoader),
         FreezeGateHooks.buildS32CloudFrozenWhiteListHook(),
         FreezeGateHooks.buildS33PolicyMakerAllowFreezeHook(),
+        // OS4：ListAppsManager 接替 MilletPolicy 的白名单职责（对应旧点位 P2 / P6 / P5+P10）
+        FreezeGateHooks.buildS43ListAppsManagerInitHook(),
+        FreezeGateHooks.buildS44SleepModeWhiteListHook(),
+        FreezeGateHooks.buildS45WhiteListQueryHook(),
+        // OS4：最底层豁免表与前台服务入口
+        FreezeGateHooks.buildS46AurogonFilterHook(),
+        FreezeGateHooks.buildS47PolicyMakerAllowFgHook(),
         BroadcastAndDozeHooks.buildS9BroadcastSkipPolicyHook(),
         BroadcastAndDozeHooks.buildS10BroadcastQueueDeliverHook(),
         FreezeGateHooks.buildS24AllowBroadcastHook(),
@@ -189,6 +198,15 @@ object SystemHooks {
         if (PrefReader.systemPrefs.blockCloudFrozenWhitelist) {
             SystemState.syncCloudFrozenWhiteListToListAppsManager(block = true, classLoader = classLoader)
         }
+        // OS4：ListAppsManager 可能早于 Hook 完成构造，这里补一次用户白名单合并
+        SystemState.refreshUserWhitePackageSnapshot()
+        runCatching { SystemState.ensureUserWhiteInListAppsManager(loader = classLoader) }
+            .onSuccess { added ->
+                Logger.alwaysWarn(
+                    "OS4 ListAppsManager 白名单合并：added=$added, 用户名单=${SystemState.userWhitePackageCount()}"
+                )
+            }
+            .onFailure { Logger.error("OS4 ListAppsManager 白名单合并失败", it) }
         if (SystemState.isGreezeReady) {
             SystemState.syncMessageAppsToAurogon()
             BroadcastAndDozeHooks.scheduleMessageDozeSync()

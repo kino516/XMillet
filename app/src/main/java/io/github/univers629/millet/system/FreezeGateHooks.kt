@@ -47,6 +47,7 @@ object FreezeGateHooks {
     private const val CLASS_RUNNING_PROCESS = "com.miui.server.greeze.RunningProcess"
     private const val CLASS_LIST_APPS_MANAGER = "com.miui.server.greeze.power.ListAppsManager"
     private const val CLASS_POLICY_MAKER = "com.miui.server.greeze.power.PolicyMaker"
+    private const val CLASS_AUROGON_FILTER_MANAGER = "com.miui.server.greeze.AurogonFilterManager"
 
     /** 统计边界深度超过该时长未更新，视为上次调用未配对退出，归零自愈。 */
     private const val STATS_DEPTH_STALE_NS = 200_000_000L
@@ -1265,6 +1266,162 @@ object FreezeGateHooks {
             param.result = null
             if (prefs.isLog) {
                 Logger.warn("系统侧拦截官方云墓碑白名单下发")
+            }
+        }
+    )
+
+    /**
+     * S43（澎湃 OS4 / Android 17）：ListAppsManager#&lt;init&gt;(Context, PowerStrategyMode)
+     *
+     * OS4 删掉了 `com.miui.powerkeeper.millet.MilletPolicy`，旧点位 P2「构造器里 union 白名单」
+     * 失去宿主。真正接替它的是 system_server 侧的 `ListAppsManager`：构造器从资源表装载
+     * SYSTEM_BLACK_LIST / DATA_WHITE_LIST / SLEEP_MODE_CTRL_LIST / BRIGHT_WHITE_LIST 等静态集合。
+     * 这里在构造完成后把用户在 XMillet 里选的白名单与消息应用并进 `USE_DATA_WHITE_LIST`，
+     * 保证 `preCheckSystemApp` / `checkFilterWhitelist` 的判定与 UI 配置一致，
+     * 而不是只靠 S33 在决策末端兜底。
+     */
+    fun buildS43ListAppsManagerInitHook(): HookSpec = HookSpec(
+        id = "S43_LIST_APPS_INIT",
+        name = "ListAppsManager#<init>",
+        targetClass = CLASS_LIST_APPS_MANAGER,
+        methodName = null,
+        paramResolver = { _, clazz ->
+            val ctors = clazz.declaredConstructors
+            (ctors.firstOrNull { it.parameterCount == 2 } ?: ctors.minByOrNull { it.parameterCount })
+                ?.parameterTypes?.toList()
+        },
+        mode = HookMode.AFTER,
+        after = { param ->
+            val host = param.thisObject?.javaClass ?: return@HookSpec
+            // 记录类句柄，供 S32 与热同步复用（不必再走 findClass）
+            SystemState.recordCloudFrozenWhiteListRaw(host, null)
+            val added = SystemState.ensureUserWhiteInListAppsManager(host)
+            if (added > 0) {
+                Logger.alwaysInfo("OS4 ListAppsManager 初始化：写入用户白名单 $added 项")
+            }
+            if (PrefReader.systemPrefs.blockCloudFrozenWhitelist) {
+                runCatching { SystemState.syncCloudFrozenWhiteListToListAppsManager(block = true, classLoader = host.classLoader) }
+            }
+        }
+    )
+
+    /**
+     * S44（澎湃 OS4 / Android 17）：ListAppsManager#updateSleepMode(Z)
+     *
+     * 旧点位 P6 在 `MilletPolicy#dealSleepModeWhiteList(List, boolean)` 上无条件置 null，
+     * 阻止「睡眠模式」把免冻结名单改写掉。OS4 的等价入口是静态方法
+     * `ListAppsManager.updateSleepMode(boolean)`：传入 true 时会把 SLEEP_MODE_CTRL_LIST
+     * 从 USE_DATA_WHITE_LIST 里整体移除。这里保持与 P6 相同的行为：直接跳过原方法。
+     */
+    fun buildS44SleepModeWhiteListHook(): HookSpec = HookSpec(
+        id = "S44_SLEEP_MODE_WL",
+        name = "ListAppsManager#updateSleepMode",
+        targetClass = CLASS_LIST_APPS_MANAGER,
+        methodName = "updateSleepMode",
+        paramTypes = listOf(Boolean::class.javaPrimitiveType!!),
+        mode = HookMode.BEFORE,
+        before = { param ->
+            param.result = null
+            if (PrefReader.systemPrefs.isLog) {
+                Logger.warn("屏蔽 OS4 睡眠模式对白名单的改写（updateSleepMode）")
+            }
+        }
+    )
+
+    /**
+     * S45（澎湃 OS4 / Android 17）：ListAppsManager#isInWhiteList(String)
+     *
+     * 旧点位 P5 / P10 在电量侧分别处理「无限制名单」与「亮屏白名单」，OS4 把两件事合并成
+     * `ListAppsManager.isInWhiteList(pkg)` 一处查询（云名单 + 数据/睡眠名单 + 亮屏时的
+     * BRIGHT_WHITE_LIST）。AFTER 阶段把用户白名单补进结果，使 `preCheckSystemApp`
+     * 给出的原因（WHITE_APP）与模块策略一致，统计不再记成「无原因放行」。
+     */
+    fun buildS45WhiteListQueryHook(): HookSpec = HookSpec(
+        id = "S45_WHITE_LIST_QUERY",
+        name = "ListAppsManager#isInWhiteList",
+        targetClass = CLASS_LIST_APPS_MANAGER,
+        methodName = "isInWhiteList",
+        paramTypes = listOf(String::class.java),
+        mode = HookMode.AFTER,
+        after = { param ->
+            val pkg = param.args.getOrNull(0) as? String ?: return@HookSpec
+            if (param.result == true) return@HookSpec
+            if (!SystemState.isUserWhitePackage(pkg)) return@HookSpec
+            param.result = true
+        }
+    )
+
+    /**
+     * S46（澎湃 OS4 / Android 17）：AurogonFilterManager#filter(int, String, int): boolean
+     *
+     * OS4 把「哪些应用不能冻结」拆成一张按位掩码选择的豁免表（AUDIO/GPS/VISIBLE/TOP_APP/
+     * NO_RESTRICT/FG_SERVICE/…），`PolicyMaker` 用不同的组合位调用它：
+     * `537029184`（不可冻结组合）、`33554436`（动态岛 + 下载）、`32`（可见性）等。
+     * 返回值 true = 通过过滤（可继续冻结），false = 命中豁免（并把 `mContinueReason` 置为命中位）。
+     *
+     * 这是整条链路里最底层、覆盖最广的一道闸：`isAllowFreeze` 只覆盖主动冻结判定，
+     * 而 `mIdleAppLimitFilter` / `mScroffBgCpuHighLoadPolicy` 等旁路也会走这里。
+     * 这里只做**收紧**：系统放行、但包在用户白名单里时改为拦截，并把原因位写成
+     * `NO_RESTRICT(64)`，这样 `PolicyMaker` 记录的原因与墓碑统计的「白名单类型 2」都能对上。
+     * 系统已经豁免的直接放行，绝不把 false 改 true，避免误杀前台/音乐/导航。
+     */
+    fun buildS46AurogonFilterHook(): HookSpec = HookSpec(
+        id = "S46_AUROGON_FILTER",
+        name = "AurogonFilterManager#filter",
+        targetClass = CLASS_AUROGON_FILTER_MANAGER,
+        methodName = "filter",
+        paramTypes = listOf(
+            Int::class.javaPrimitiveType!!,
+            String::class.java,
+            Int::class.javaPrimitiveType!!
+        ),
+        mode = HookMode.AFTER,
+        after = { param ->
+            if (!SystemState.isGreezeReady) return@HookSpec
+            if (param.throwable != null) return@HookSpec
+            if (param.result != true) return@HookSpec
+            val uid = param.args.getOrNull(0) as? Int ?: return@HookSpec
+            if (!AppUidUtils.isManagedAppUid(uid)) return@HookSpec
+            val pkg = param.args.getOrNull(1) as? String ?: return@HookSpec
+            if (!SystemState.isUserWhitePackage(pkg)) return@HookSpec
+            param.result = false
+            // 复用官方的 NO_RESTRICT 原因位（64），让系统侧日志/统计把这次拦截归到白名单
+            runCatching { XReflect.setObjectField(param.thisObject, "mContinueReason", 64) }
+            if (PrefReader.systemPrefs.freezeStats) {
+                FreezeStatsRecorder.recordProtect(uid, "filter", pkg)
+            }
+            if (PrefReader.systemPrefs.isLog) {
+                Logger.warn("过滤层拦截冻结 $pkg (UID=$uid, 用户白名单)")
+            }
+        }
+    )
+
+    /**
+     * S47（澎湃 OS4 / Android 17）：PolicyMaker#isAllowFg(int): boolean
+     *
+     * 前台服务豁免的新入口：`checkFgServiceState` 里 `isAllowFg` 返回 true 时给
+     * TRY_FREEZE_AGAIN（不冻结），false 时直接 FREEZE_ABLE。用户白名单里的应用
+     * 如果恰好常驻前台服务，只靠 S33/S46 仍可能在 `checkAgainPolicy` 里被判可冻结，
+     * 这里补最后一层：白名单包一律给豁免。
+     */
+    fun buildS47PolicyMakerAllowFgHook(): HookSpec = HookSpec(
+        id = "S47_POLICY_ALLOW_FG",
+        name = "PolicyMaker#isAllowFg",
+        targetClass = CLASS_POLICY_MAKER,
+        methodName = "isAllowFg",
+        paramTypes = listOf(Int::class.javaPrimitiveType!!),
+        mode = HookMode.AFTER,
+        after = { param ->
+            if (!SystemState.isGreezeReady) return@HookSpec
+            if (param.throwable != null) return@HookSpec
+            if (param.result == true) return@HookSpec
+            val uid = param.args.getOrNull(0) as? Int ?: return@HookSpec
+            if (!AppUidUtils.isManagedAppUid(uid)) return@HookSpec
+            val pkg = SystemState.getPackageNameForUid(uid) ?: return@HookSpec
+            if (!SystemState.isUserWhitePackage(pkg)) return@HookSpec
+            param.result = true
+            if (PrefReader.systemPrefs.freezeStats) {
+                FreezeStatsRecorder.recordProtect(uid, "isAllowFg", pkg)
             }
         }
     )

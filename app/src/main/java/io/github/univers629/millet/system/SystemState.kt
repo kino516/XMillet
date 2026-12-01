@@ -1172,6 +1172,59 @@ object SystemState {
         }
     }
 
+    /** 用户白名单 + 消息应用的包名快照，供 S45 这类高频判定点无分配读取。 */
+    @Volatile
+    private var userWhitePackageSnapshot: Set<String> = emptySet()
+
+    /** 刷新用户白名单包名快照（主用户 + 双开），配置变更后调用。 */
+    fun refreshUserWhitePackageSnapshot() {
+        val prefs = PrefReader.systemPrefs
+        val merged = LinkedHashSet<String>()
+        merged.addAll(AppUidUtils.policyPackagesForUser(prefs.whiteAppSet, AppUidUtils.PRIMARY_USER_ID))
+        merged.addAll(AppUidUtils.policyPackagesForUser(prefs.messageAppSet, AppUidUtils.PRIMARY_USER_ID))
+        merged.addAll(AppUidUtils.policyPackagesForUser(prefs.whiteAppSet, AppUidUtils.DUAL_APP_USER_ID))
+        merged.addAll(AppUidUtils.policyPackagesForUser(prefs.messageAppSet, AppUidUtils.DUAL_APP_USER_ID))
+        userWhitePackageSnapshot = merged
+    }
+
+    /** 包名是否属于用户显式放行的白名单/消息应用。 */
+    fun isUserWhitePackage(packageName: String): Boolean {
+        if (userWhitePackageSnapshot.isEmpty()) refreshUserWhitePackageSnapshot()
+        return packageName in userWhitePackageSnapshot
+    }
+
+    /** 当前生效的用户白名单条目数（诊断用）。 */
+    fun userWhitePackageCount(): Int = userWhitePackageSnapshot.size
+
+    /**
+     * 把用户白名单 / 消息应用合并进 OS3/OS4 `ListAppsManager` 的 `USE_DATA_WHITE_LIST`。
+     *
+     * OS4 的 `ListAppsManager` 接替了旧版 `MilletPolicy` 的白名单职责：构造器只装内置资源表，
+     * 用户配置必须由模块 union 进去，否则 `preCheckSystemApp` / `checkFilterWhitelist`
+     * 的判定与模块策略不一致（只能靠 S33 在决策末端兜底，统计原因也会漏）。
+     *
+     * @return 本次实际新增条数；宿主不存在该类或找不到集合时返回 -1。
+     */
+    fun ensureUserWhiteInListAppsManager(clazz: Class<*>? = null, loader: ClassLoader? = null): Int {
+        val target = clazz
+            ?: listAppsManagerClass
+            ?: XReflect.findClassIfExists(
+                CLASS_LIST_APPS_MANAGER,
+                loader ?: greezeService?.javaClass?.classLoader ?: SystemState::class.java.classLoader
+            )?.also { listAppsManagerClass = it }
+            ?: return -1
+        val set = resolveStaticMutableSet(target, LIST_APPS_DATA_WHITE_FIELDS)
+            ?: resolveUseDataWhiteSetByMethod(target)
+            ?: return -1
+        if (userWhitePackageSnapshot.isEmpty()) refreshUserWhitePackageSnapshot()
+        var added = 0
+        synchronized(cloudFrozenWhiteListLock) {
+            for (pkg in userWhitePackageSnapshot) {
+                if (set.add(pkg)) added++
+            }
+        }
+        return added
+    }
     /** 仅供单测清理静态缓存。 */
     internal fun resetCloudFrozenWhiteListCacheForTest() {
         synchronized(cloudFrozenWhiteListLock) {
