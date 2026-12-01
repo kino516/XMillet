@@ -3,6 +3,7 @@ import io.github.univers629.millet.ui.util.GlassOverlayListPopup
 import io.github.univers629.millet.ui.util.MilletTopAppBar
 import io.github.univers629.millet.ui.util.BarIconButton
 
+import android.content.pm.PackageManager
 import android.os.Build
 import android.widget.Toast
 import io.github.univers629.millet.BuildConfig
@@ -96,6 +97,9 @@ import top.yukonga.miuix.kmp.utils.PressFeedbackType
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
+/** 「电量与性能」宿主包名，与模块作用域 `com.miui.powerkeeper` 保持一致。 */
+private const val POWER_KEEPER_PACKAGE = "com.miui.powerkeeper"
+
 @Immutable
 data class RunningProcessUiModel(
     val appName: String,
@@ -132,6 +136,47 @@ fun HomeRoute(
     val runtimeRepo = remember(context) { context.appUiContainer.runtimeAndAppsRepository }
     val vm: HomeViewModel = viewModel { HomeViewModel(runtimeRepo) }
     val uiState by vm.uiState.collectAsStateWithLifecycle()
+    val repairScope = rememberCoroutineScope()
+    var autoRepairTried by remember { mutableStateOf(false) }
+    var repairing by remember { mutableStateOf(false) }
+
+    // powerkeeper 被 pm disable / 进程被清掉时，电量侧永远不会握手。这条链路只能由
+    // system_server 改写组件状态并拉起常驻服务，App 侧只负责发起请求与刷新结果。
+    val ensurePowerKeeper: () -> Unit = remember(context, vm) {
+        {
+            if (!repairing) {
+                repairing = true
+                repairScope.launch {
+                    val bits = vm.ensurePowerKeeper()
+                    val message = when {
+                        bits == null -> "未连接到 XMillet 系统服务，请检查 LSPosed 作用域"
+                        bits and 4 != 0 -> "电量与性能已连接"
+                        else -> "已请求启用并拉起电量与性能"
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                    kotlinx.coroutines.delay(1_500L)
+                    vm.refresh()
+                    repairing = false
+                }
+            }
+        }
+    }
+
+    // 打开主页时若已处于断链状态，自动补一次；失败后不再骚扰，留给用户点卡片重试。
+    LaunchedEffect(
+        uiState.runtimeStatus.binderAlive,
+        uiState.runtimeStatus.powerKeeperConnected,
+        isActivated,
+    ) {
+        if (isActivated &&
+            uiState.runtimeStatus.binderAlive &&
+            !uiState.runtimeStatus.powerKeeperConnected &&
+            !autoRepairTried
+        ) {
+            autoRepairTried = true
+            ensurePowerKeeper()
+        }
+    }
 
     HomeScreenMiuix(
         runtimeStatus = uiState.runtimeStatus,
@@ -140,6 +185,7 @@ fun HomeRoute(
         bottomInnerPadding = bottomInnerPadding,
         onRefresh = vm::refresh,
         onThawAll = vm::thawAll,
+        onEnsurePowerKeeper = ensurePowerKeeper,
         onNavigateToTab = onNavigateToTab,
         onNavigateToProcessList = onNavigateToProcessList,
         onOpenApps = onOpenApps,
@@ -158,6 +204,8 @@ fun HomeScreenMiuix(
     bottomInnerPadding: Dp,
     onRefresh: () -> Unit,
     onThawAll: () -> Unit = {},
+    /** 启用并拉起「电量与性能」；只在收到「电量侧未连接」时由提示卡与自动补链调用。 */
+    onEnsurePowerKeeper: () -> Unit = {},
     onNavigateToTab: (io.github.univers629.millet.ui.component.BottomBarDestination) -> Unit,
     onNavigateToProcessList: (filterIndex: Int) -> Unit = {
         onNavigateToTab(io.github.univers629.millet.ui.component.BottomBarDestination.Processes)
@@ -332,13 +380,28 @@ fun HomeScreenMiuix(
                     }
                 }
 
-                // 2. 若 PowerKeeper 尚未握手连接，展示提示卡片
+                // 2. 若 PowerKeeper 尚未握手连接，展示提示卡片（区分「被禁用」与「仅未运行」）
                 if (runtimeStatus.binderAlive && !runtimeStatus.powerKeeperConnected) {
                     item {
+                        // 被去精简脚本 pm disable 的机器上，任何「亮灭屏」都不会唤醒电量侧，
+                        // 因此这里先分清两种成因，再给可执行的那条路径。
+                        val pkDisabled = remember(runtimeStatus.powerKeeperConnected) {
+                            runCatching {
+                                context.packageManager.getApplicationEnabledSetting(POWER_KEEPER_PACKAGE)
+                            }.getOrNull()?.let { state ->
+                                state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
+                                    state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER ||
+                                    state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED
+                            } ?: false
+                        }
                         WarningCard(
-                            message = "「电量与性能 (PowerKeeper)」尚未连接到系统服务。重启电量与性能进程或亮灭屏一次即可自动完成双向握手。",
-                            level = WarningLevel.Notice,
-                            onClick = onRefresh
+                            message = if (pkDisabled) {
+                                "「电量与性能 (PowerKeeper)」已被禁用（去精简脚本常见操作），模块无法注入电量侧 Hook。点按此处由系统服务自动重新启用并拉起。"
+                            } else {
+                                "「电量与性能 (PowerKeeper)」尚未连接到系统服务。点按此处立即重新拉起；也可重启电量与性能进程或亮灭屏一次等待双向握手。"
+                            },
+                            level = if (pkDisabled) WarningLevel.Error else WarningLevel.Notice,
+                            onClick = onEnsurePowerKeeper
                         )
                     }
                 } else if (!runtimeStatus.binderAlive) {
